@@ -1,51 +1,563 @@
-name: Publish to Maven Central
+#
+# Copyright (c) 2026 ZettaScale Technology
+#
+# This program and the accompanying materials are made available under the
+# terms of the Eclipse Public License 2.0 which is available at
+# http://www.eclipse.org/legal/epl-2.0, or the Apache License, Version 2.0
+# which is available at https://www.apache.org/licenses/LICENSE-2.0.
+#
+# SPDX-License-Identifier: EPL-2.0 OR Apache-2.0
+#
+# Contributors:
+#   ZettaScale Zenoh Team, <zenoh@zettascale.tech>
+#
+# All three publications — the root module, the JVM artifact and the AAR — are
+# released from a *single* Gradle invocation, so they land in one staging
+# repository and are released together. Splitting them leaves a window where one
+# artifact is public and the others never appear, and a Maven Central release
+# cannot be withdrawn.
+#
+name: Publish
 
 on:
-  push:
-    tags:
-      - 'v*'
+  workflow_call:
+    inputs:
+      snapshot:
+        description: "If the publication is for a snapshot version."
+        type: boolean
+        required: true
+        default: false
+      branch:
+        # Resolved to an immutable commit once, by `resolve-source` below, and it
+        # is that commit every job checks out. A branch name here would otherwise
+        # be resolved independently by each of them, and this workflow runs for
+        # about half an hour.
+        description: Branch, tag or commit to build from
+        type: string
+        required: false
+      source-repository:
+        # A called workflow runs with the *caller's* context, so an unqualified
+        # checkout would fetch the caller's repository. Downstream SDKs call this
+        # workflow to publish their own copy of this library (see PUBLISHING.md),
+        # and pass their own name for it here.
+        description: Repository holding the sources to build (defaults to the caller's own)
+        type: string
+        required: false
+      version-qualifier:
+        # Read by build.gradle.kts. Snapshot-only, and checked there as well as
+        # in `resolve-source`, which rejects it before anything is built.
+        description: "Inserted before -SNAPSHOT, so downstream copies do not overwrite ours"
+        type: string
+        required: false
+      expected-base-version:
+        # The coordinate is derived from the checked-out version.txt, while a
+        # caller names a fixed version of its own. Passing what it expects is how
+        # a pin that moved past a version bump here fails before publishing
+        # something the caller cannot resolve.
+        description: The version.txt the caller expects the pinned source to have
+        type: string
+        required: false
+      maven_publish:
+        type: boolean
+        required: false
+        default: true
 
 env:
   RUST_BACKTRACE: 1
   CARGO_TERM_COLOR: always
+  # Where the cross-built libraries are collected before Gradle packages them.
+  # Kept in step with `jniLibsDir` / `androidLibsDir` in build.gradle.kts.
+  JNI_LIB_PATHS: jni-libs
+  ANDROID_LIB_PATHS: android-libs
+  # `cargo install --locked` pins the dependencies of the selected release, not
+  # which release is selected, so each build tool's exact version is pinned here.
+  # Note this pins the *executable*, not the sysroot: cross resolves its image as
+  # `ghcr.io/cross-rs/<target>:<version>`, a mutable tag rather than a digest. The
+  # glibc check below enforces the compatibility bound we promise; it does not
+  # otherwise fix the image.
+  CROSS_VERSION: 0.2.5
+  # The oldest glibc a release promises to run on. Currently the cross images
+  # produce 2.18; the margin is deliberate, so a benign image bump does not fail
+  # a release while a consequential one still does.
+  SUPPORTED_GLIBC: "2.28"
+  CARGO_NDK_VERSION: 4.1.2
+  ANDROID_NDK_VERSION: r26
 
 jobs:
-  publish:
-    name: Publish to Maven Central
+  # What every job below checks out, decided once.
+  #
+  # `branch` accepts a branch name, and this workflow takes about half an hour:
+  # resolved per job, `main` moving mid-run would package native libraries built
+  # from one commit into an artifact whose POM is stamped with another. A
+  # downstream stamp check would then read that as current and reuse a
+  # JNI-incompatible build. So it is resolved to a commit once, here.
+  resolve-source:
+    name: Resolve the source revision
+    runs-on: ubuntu-latest
+    outputs:
+      sha: ${{ steps.resolve.outputs.sha }}
+    steps:
+      # Everything a caller asked for that can be judged before half an hour of
+      # cross-compilation. The qualifier goes through the environment rather than
+      # string interpolation: it is caller input, and would otherwise be pasted
+      # into executable script text.
+      - name: Check what was asked for
+        if: inputs.version-qualifier != ''
+        env:
+          VERSION_QUALIFIER: ${{ inputs.version-qualifier }}
+          SOURCE_REF: ${{ inputs.branch }}
+          EXPECTED_BASE_VERSION: ${{ inputs.expected-base-version }}
+        run: |
+          set -eo pipefail
+          [[ $VERSION_QUALIFIER =~ ^[a-z0-9]+(-[a-z0-9]+)*$ ]] || {
+            echo "::error::version-qualifier must be lowercase alphanumeric words separated by" \
+                 "hyphens; got '$VERSION_QUALIFIER'"
+            exit 1
+          }
+          # build.gradle.kts refuses this too, but only once the consumer test
+          # configures — six desktop targets and the Android build later.
+          [[ "${{ inputs.snapshot }}" == "true" ]] || {
+            echo "::error::a qualified version is only ever a snapshot;" \
+                 "releases are published from this repository unqualified"
+            exit 1
+          }
+          # Without a ref the checkout below takes the default branch, so a
+          # downstream copy would be built from a moving target — the opposite of
+          # why it pins one.
+          [[ -n $SOURCE_REF ]] || {
+            echo "::error::publishing a qualified copy needs an explicit branch"
+            exit 1
+          }
+          # Optional in general, mandatory here: omitted, the version comparison
+          # below would simply not happen, which is the drift it exists to catch.
+          [[ -n $EXPECTED_BASE_VERSION ]] || {
+            echo "::error::publishing a qualified copy needs expected-base-version," \
+                 "the version.txt the caller expects the pinned source to have"
+            exit 1
+          }
+
+      # The same action every job below uses, so a branch, tag or commit resolves
+      # the way it will resolve there — `git ls-remote <name>` would match by ref
+      # pattern and could pick refs/heads/… over the refs/tags/… that was meant.
+      # What comes out is a commit, and that is what the rest of the run checks
+      # out.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ inputs.source-repository || github.repository }}
+          ref: ${{ inputs.branch }}
+
+      - name: Resolve it to a commit
+        id: resolve
+        run: |
+          set -eo pipefail
+          sha=$(git rev-parse HEAD)
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          echo "Building ${{ inputs.source-repository || github.repository }} at $sha" \
+            >> "$GITHUB_STEP_SUMMARY"
+
+      # A downstream caller pins a commit of *this* repository, and it is that
+      # commit's build.gradle.kts that has to honour the qualifier and write the
+      # commit stamp. Pinned before those existed, everything below would succeed
+      # while publishing an unqualified, unstamped artifact — and the caller would
+      # fail later, resolving a coordinate that was never uploaded.
+      #
+      # The version is the other half: the coordinate comes from this source's
+      # version.txt, while the caller names a fixed version of its own. Let those
+      # diverge — the pin moves past a version bump here — and the run publishes
+      # 1.10.0-java-SNAPSHOT while the SDK still resolves 1.9.0-java-SNAPSHOT.
+      - name: Check the source can publish what was asked for
+        if: inputs.version-qualifier != ''
+        env:
+          EXPECTED_BASE_VERSION: ${{ inputs.expected-base-version }}
+          VERSION_QUALIFIER: ${{ inputs.version-qualifier }}
+        run: |
+          set -eo pipefail
+          grep -q versionQualifier build.gradle.kts || {
+            echo "::error::${{ steps.resolve.outputs.sha }} predates versionQualifier support;" \
+                 "pin a commit that has it (eclipse-zenoh/zenoh-flat-jni#37 or later)"
+            exit 1
+          }
+          version=$(tr -d '[:space:]' < version.txt)
+          if [[ $version != "$EXPECTED_BASE_VERSION" ]]; then
+            echo "::error::${{ steps.resolve.outputs.sha }} is version $version, but the caller" \
+                 "expects $EXPECTED_BASE_VERSION — it would publish and then fail to resolve" \
+                 "$EXPECTED_BASE_VERSION-$VERSION_QUALIFIER-SNAPSHOT"
+            exit 1
+          fi
+
+  desktop-natives:
+    name: Build for ${{ matrix.target }}
+    needs: resolve-source
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Linux builds go through `cross`, which compiles inside a container
+          # with a much older glibc. Built natively on ubuntu-latest (24.04) the
+          # library requires GLIBC_2.39 and will not load on Ubuntu 22.04,
+          # Debian 12 or RHEL 9 — a floor most users would hit before us.
+          - { target: x86_64-unknown-linux-gnu,  os: ubuntu-latest,  lib: libzenoh_flat_jni.so,    build-cmd: cross }
+          - { target: aarch64-unknown-linux-gnu, os: ubuntu-latest,  lib: libzenoh_flat_jni.so,    build-cmd: cross }
+          - { target: x86_64-apple-darwin,       os: macos-latest,   lib: libzenoh_flat_jni.dylib, build-cmd: cargo }
+          - { target: aarch64-apple-darwin,      os: macos-latest,   lib: libzenoh_flat_jni.dylib, build-cmd: cargo }
+          - { target: x86_64-pc-windows-msvc,    os: windows-latest, lib: zenoh_flat_jni.dll,      build-cmd: cargo }
+          - { target: aarch64-pc-windows-msvc,   os: windows-latest, lib: zenoh_flat_jni.dll,      build-cmd: cargo }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ inputs.source-repository || github.repository }}
+          ref: ${{ needs.resolve-source.outputs.sha }}
+
+      # No toolchain is named here on purpose: rust-toolchain.toml pins it, and
+      # the release must use the same compiler CI and the lockfile sync use.
+      - name: Install Rust toolchain
+        run: |
+          rustup show
+          rustup target add ${{ matrix.target }}
+
+      - name: Install cross
+        if: matrix.build-cmd == 'cross'
+        run: cargo install cross --locked --version ${{ env.CROSS_VERSION }}
+
+      - name: Build
+        run: ${{ matrix.build-cmd }} build --release --locked --target ${{ matrix.target }}
+
+      # build.rs rewrites the committed bindings on every build. A diff means the
+      # release would ship generated sources nobody reviewed. Checked once, on
+      # the host target, since the output does not vary per target.
+      - name: Fail on generated-source drift
+        if: matrix.target == 'x86_64-unknown-linux-gnu'
+        shell: bash
+        run: |
+          git add -A -- src/generated_bindings.rs kotlin/generated kotlin/REPORT.md
+          git diff --cached --exit-code || {
+            echo "::error::Generated artifacts are stale. Run 'cargo build' and commit the result."
+            exit 1
+          }
+
+      # The JAR resource layout NativeLibrary.determineTarget() resolves:
+      # <target>/<target>.zip holding exactly the one library.
+      - name: Packaging
+        shell: bash
+        run: |
+          set -euo pipefail
+          out="$GITHUB_WORKSPACE/${{ env.JNI_LIB_PATHS }}/${{ matrix.target }}"
+          mkdir -p "$out"
+          cd "target/${{ matrix.target }}/release"
+          if command -v zip >/dev/null; then
+            zip -j "$out/${{ matrix.target }}.zip" "${{ matrix.lib }}"
+          else
+            7z -y a "$out/${{ matrix.target }}.zip" "${{ matrix.lib }}"
+          fi
+          cd "$GITHUB_WORKSPACE/${{ env.JNI_LIB_PATHS }}"
+          # Informational only, so it must never fail the build — a release once
+          # died here on exit 127. Git Bash on the Windows runners has sha256sum
+          # but no shasum; macOS has shasum but no sha256sum.
+          archive="${{ matrix.target }}/${{ matrix.target }}.zip"
+          { shasum -a 256 "$archive" 2>/dev/null \
+            || sha256sum "$archive" 2>/dev/null \
+            || echo "$archive (checksum unavailable)"; } >> "$GITHUB_STEP_SUMMARY"
+
+      # The glibc floor is a user-visible property of the release, so measure it
+      # and fail on it — a number in a job summary that nobody reads is not a
+      # guarantee. `readelf` parses the ELF directly and is architecture-
+      # independent, unlike anything relying on a BFD backend.
+      - name: Check the glibc requirement
+        if: matrix.build-cmd == 'cross'
+        shell: bash
+        run: |
+          lib="target/${{ matrix.target }}/release/${{ matrix.lib }}"
+          floor=$(readelf -V "$lib" | grep -o 'GLIBC_[0-9.]*' | sed 's/GLIBC_//' | sort -uV | tail -1)
+          echo "${{ matrix.target }} requires glibc ${floor:-none} (cross ${{ env.CROSS_VERSION }})" >> "$GITHUB_STEP_SUMMARY"
+          if [ "$(printf '%s\n%s\n' "$floor" "$SUPPORTED_GLIBC" | sort -V | tail -1)" != "$SUPPORTED_GLIBC" ]; then
+            echo "::error::${{ matrix.target }} requires glibc $floor, above the supported $SUPPORTED_GLIBC"
+            exit 1
+          fi
+        env:
+          SUPPORTED_GLIBC: ${{ env.SUPPORTED_GLIBC }}
+
+      - name: Upload packages
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: desktop-${{ matrix.target }}
+          path: ${{ env.JNI_LIB_PATHS }}
+          if-no-files-found: error
+
+  android-natives:
+    name: Build the Android ABIs
+    needs: resolve-source
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ inputs.source-repository || github.repository }}
+          ref: ${{ needs.resolve-source.outputs.sha }}
 
-      - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
+      - uses: nttld/setup-ndk@ed92fe6cadad69be94a966a7ee3271275e62f779 # v1.6.0
+        id: ndk
+        with:
+          ndk-version: ${{ env.ANDROID_NDK_VERSION }}
+          add-to-path: false
 
-      - name: Install JDK
-        uses: actions/setup-java@v3
+      # rust-toolchain.toml pins the channel; only the targets are added here.
+      - name: Install Rust toolchain
+        run: |
+          rustup show
+          rustup target add armv7-linux-androideabi aarch64-linux-android i686-linux-android x86_64-linux-android
+
+      - name: Install cargo-ndk
+        run: cargo install cargo-ndk --locked --version ${{ env.CARGO_NDK_VERSION }}
+
+      - uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5.7.0
         with:
           distribution: temurin
-          java-version: '11'
-          cache: gradle
+          java-version: 11
 
-      - name: Build Rust library
-        run: cargo build --release
-
-      - name: Setup GPG
-        run: |
-          mkdir -p ~/.gnupg
-          echo "${{ secrets.ORG_GPG_PRIVATE_KEY }}" | base64 -d | gpg --batch --import
-          echo "${{ secrets.ORG_GPG_PASSPHRASE }}" | gpg --batch --pinentry-mode loopback --passphrase-fd 0 --list-secret-keys
-
-      - name: Build and publish JAR
-        run: ./gradlew publish --no-parallel -DremotePublication=true -Drelease=true
+      # Through the Gradle task, not a copy of its command line: `buildAndroidLibs`
+      # is what the README tells a developer to run, so CI exercising the same
+      # entry point is what keeps the two from drifting. cargo-ndk's -o writes
+      # exactly the AAR's jni/<abi>/ layout, so nothing is repackaged.
+      - name: Build every advertised ABI
         env:
+          ANDROID_NDK_HOME: ${{ steps.ndk.outputs.ndk-path }}
+        run: ./gradlew buildAndroidLibs
+
+      - name: Record the toolchain and checksums
+        run: |
+          {
+            echo "NDK ${{ env.ANDROID_NDK_VERSION }}, cargo-ndk ${{ env.CARGO_NDK_VERSION }}"
+            shasum -a 256 ${{ env.ANDROID_LIB_PATHS }}/*/libzenoh_flat_jni.so
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload packages
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: android-natives
+          path: ${{ env.ANDROID_LIB_PATHS }}
+          if-no-files-found: error
+
+  # Maven Central releases are immutable, so the candidate is consumed as a real
+  # Maven dependency before it is published anywhere. The consumer resolves from
+  # an isolated file repository with content filters, so it cannot silently fall
+  # back to Central and pass against an older release.
+  consumer-test:
+    name: Consume the candidate on ${{ matrix.os }}
+    needs: [resolve-source, desktop-natives]
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ inputs.source-repository || github.repository }}
+          ref: ${{ needs.resolve-source.outputs.sha }}
+
+      - name: Create resources destination
+        shell: bash
+        run: mkdir -p ${{ env.JNI_LIB_PATHS }}
+
+      - name: Download result of previous builds
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          pattern: desktop-*
+          merge-multiple: true
+          path: ${{ env.JNI_LIB_PATHS }}
+
+      # The layout Gradle expects is `<target>/<target>.zip` directly under
+      # jni-libs/. Printing it makes a mismatch obvious in the log instead of
+      # only surfacing as verifyDesktopArtifact's "missing native resource".
+      - name: Show the downloaded layout
+        shell: bash
+        run: find ${{ env.JNI_LIB_PATHS }} -type f | sort
+
+      - uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5.7.0
+        with:
+          distribution: temurin
+          java-version: 11
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@0723195856401067f7a2779048b490ace7a47d7c # v5.0.2
+        with:
+          gradle-version: '8.5'
+
+      # Must match what the publish job will use, so the smoke test exercises the
+      # coordinates that actually get published rather than a same-content
+      # artifact under a different version.
+      - name: Set pub mode env var
+        shell: bash
+        run: |
+          if [[ "${{ inputs.snapshot }}" == "true" ]]; then
+            echo "PUB_MODE=-PSNAPSHOT" >> $GITHUB_ENV
+          fi
+
+      # `-PprebuiltAndroidLibs=true` because this job has no NDK: configuring the
+      # Android target drags in `buildAndroidLibs`, and this is a JVM-only check
+      # — it publishes the root and JVM modules and consumes them from a file
+      # repository. No `-PremotePublication=true` either: that switches on
+      # signing, and this job has no GPG secrets. The JAR is the same multi-platform artifact
+      # either way — `jni-libs/` being present is what selects that layout — and
+      # verifyDesktopArtifact still runs.
+      - name: Publish the candidate to an isolated file repository
+        # Explicit shell: this job runs on the Windows matrix too, where the
+        # default is PowerShell and `\` is not a line continuation — the
+        # invocation below would be split and the properties silently dropped.
+        shell: bash
+        # The qualifier arrives through the environment and is expanded as an
+        # array element, so a caller cannot inject shell syntax or split it into
+        # extra arguments. Same in every step below that uses it.
+        env:
+          VERSION_QUALIFIER: ${{ inputs.version-qualifier }}
+        run: |
+          set -eo pipefail
+          qualifier=()
+          [[ -z $VERSION_QUALIFIER ]] || qualifier=("-PversionQualifier=$VERSION_QUALIFIER")
+          ./gradlew publishKotlinMultiplatformPublicationToDryRunRepository \
+                    publishJvmPublicationToDryRunRepository \
+                    -Prelease=true -PprebuiltAndroidLibs=true ${{ env.PUB_MODE }} \
+                    "${qualifier[@]}" --no-daemon
+
+      # Resolved through the file repository, with `--refresh-dependencies` so a
+      # cached artifact of the same coordinates cannot stand in for it.
+      - name: Smoke-test the candidate as an external consumer
+        working-directory: ci/consumer-smoke-test
+        shell: bash
+        env:
+          VERSION_QUALIFIER: ${{ inputs.version-qualifier }}
+        run: |
+          set -eo pipefail
+          repo="$GITHUB_WORKSPACE/build/dry-run-repository"
+          version=$(tr -d '[:space:]' < "$GITHUB_WORKSPACE/version.txt")
+          if [[ -n $VERSION_QUALIFIER ]]; then
+            version="$version-$VERSION_QUALIFIER"
+          fi
+          if [[ "${{ inputs.snapshot }}" == "true" ]]; then
+            version="$version-SNAPSHOT"
+          fi
+          echo "Consuming org.eclipse.zenoh:zenoh-flat-jni:$version"
+          gradle run --no-daemon --refresh-dependencies \
+            -PcandidateRepository="file://$repo" \
+            -PcandidateVersion="$version"
+
+  publish:
+    name: Publish to Maven Central
+    needs: [resolve-source, desktop-natives, android-natives, consumer-test]
+    permissions:
+      contents: read
+      packages: write
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ inputs.source-repository || github.repository }}
+          ref: ${{ needs.resolve-source.outputs.sha }}
+
+      - name: Check that every version declaration agrees
+        shell: bash
+        run: |
+          set -euo pipefail
+          version=$(tr -d '[:space:]' < version.txt)
+          cargo_version=$(sed -n '/^\[package\]/,/^\[/p' Cargo.toml \
+            | sed -n 's/^version = "\(.*\)"$/\1/p' | head -1)
+          test "$cargo_version" = "$version" \
+            || { echo "::error::Cargo.toml says $cargo_version, version.txt says $version"; exit 1; }
+          echo "Publishing $version" >> "$GITHUB_STEP_SUMMARY"
+
+      # All three coordinates are checked before any is published. Central releases
+      # are immutable, so republishing cannot succeed — and an occupied *Android*
+      # coordinate must not be discovered after the JVM artifact is already
+      # public. Snapshots are exempt: they live in a mutable repository.
+      - name: Refuse to overwrite an existing Maven Central release
+        if: ${{ inputs.snapshot == false }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          v=$(tr -d '[:space:]' < version.txt)
+          for artifact in zenoh-flat-jni zenoh-flat-jni-jvm zenoh-flat-jni-android; do
+            url="https://repo1.maven.org/maven2/org/eclipse/zenoh/$artifact/$v/$artifact-$v.pom"
+            if curl -sfIL -o /dev/null "$url"; then
+              echo "::error::org.eclipse.zenoh:$artifact:$v is already on Maven Central and cannot be replaced"
+              exit 1
+            fi
+            echo "org.eclipse.zenoh:$artifact:$v is free on Maven Central" >> "$GITHUB_STEP_SUMMARY"
+          done
+
+      - name: Create resources destinations
+        run: mkdir -p ${{ env.JNI_LIB_PATHS }} ${{ env.ANDROID_LIB_PATHS }}
+
+      - name: Download the desktop natives
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          pattern: desktop-*
+          merge-multiple: true
+          path: ${{ env.JNI_LIB_PATHS }}
+
+      - name: Download the Android natives
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: android-natives
+          path: ${{ env.ANDROID_LIB_PATHS }}
+
+      - name: Show the downloaded layout
+        shell: bash
+        run: find ${{ env.JNI_LIB_PATHS }} ${{ env.ANDROID_LIB_PATHS }} -type f | sort
+
+      - uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5.7.0
+        with:
+          distribution: temurin
+          java-version: 11
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@0723195856401067f7a2779048b490ace7a47d7c # v5.0.2
+
+      # Both artifacts are assembled and verified before anything is uploaded,
+      # so a `maven_publish: false` rehearsal still exercises every check.
+      # verifyDesktopArtifact and verifyAndroidArtifact otherwise only run as
+      # dependencies of a publication task.
+      - name: Assemble and verify the two native-bearing artifacts
+        run: ./gradlew jvmJar assembleRelease verifyDesktopArtifact verifyAndroidArtifact -Prelease=true -PprebuiltAndroidLibs=true
+
+      - name: Set pub mode env var
+        # Note: This step is intended to allow publishing snapshot packages.
+        # It allows to optionally append the property -PSNAPSHOT to the gradle
+        # publication task on the next step, resulting in the package version
+        # following the convention '<version>-SNAPSHOT'. Snapshots go to a
+        # separate repository that is not staged, so they are not closed either.
+        run: |
+          if [[ "${{ inputs.snapshot }}" == "true" ]]; then
+            echo "PUB_MODE=-PSNAPSHOT" >> $GITHUB_ENV
+          else
+            echo "RELEASE=closeAndReleaseSonatypeStagingRepository" >> $GITHUB_ENV
+          fi
+
+      # One Gradle invocation, so all three publications go into the same staging
+      # repository and are released by the single closeAndRelease that follows
+      # them. Either every artifact becomes public or none does.
+      - if: ${{ inputs.maven_publish == true }}
+        name: Gradle Publish to Maven Central repository
+        run: |
+          set -eo pipefail
+          qualifier=()
+          [[ -z $VERSION_QUALIFIER ]] || qualifier=("-PversionQualifier=$VERSION_QUALIFIER")
+          ./gradlew publishKotlinMultiplatformPublicationToSonatypeRepository \
+                    publishJvmPublicationToSonatypeRepository \
+                    publishAndroidReleasePublicationToSonatypeRepository \
+                    ${{ env.RELEASE }} --info -PremotePublication=true -Prelease=true \
+                    -PprebuiltAndroidLibs=true ${{ env.PUB_MODE }} "${qualifier[@]}"
+        env:
+          VERSION_QUALIFIER: ${{ inputs.version-qualifier }}
+          CENTRAL_SONATYPE_TOKEN_USERNAME: ${{ secrets.CENTRAL_SONATYPE_TOKEN_USERNAME }}
+          CENTRAL_SONATYPE_TOKEN_PASSWORD: ${{ secrets.CENTRAL_SONATYPE_TOKEN_PASSWORD }}
+          ORG_GPG_KEY_ID: ${{ secrets.ORG_GPG_KEY_ID }}
           ORG_GPG_SUBKEY_ID: ${{ secrets.ORG_GPG_SUBKEY_ID }}
           ORG_GPG_PRIVATE_KEY: ${{ secrets.ORG_GPG_PRIVATE_KEY }}
           ORG_GPG_PASSPHRASE: ${{ secrets.ORG_GPG_PASSPHRASE }}
-          OSSRH_USERNAME: ${{ secrets.OSSRH_USERNAME }}
-          OSSRH_PASSWORD: ${{ secrets.OSSRH_PASSWORD }}
 
-      - name: Create Release
-        uses: ncipollo/release-action@v1
+      - name: Upload gradle problems report
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
-          draft: false
-          prerelease: false
+          name: problem-reports-${{ github.job }}.zip
+          path: ${{ github.workspace }}/build/reports/problems/

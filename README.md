@@ -1,12 +1,12 @@
 # Zenoh Flat JNI
 
-[![CI](https://github.com/ZettaScaleLabs/zenoh-flat-jni/actions/workflows/ci.yml/badge.svg)](https://github.com/ZettaScaleLabs/zenoh-flat-jni/actions/workflows/ci.yml)
+[![CI](https://github.com/eclipse-zenoh/zenoh-flat-jni/actions/workflows/ci.yml/badge.svg)](https://github.com/eclipse-zenoh/zenoh-flat-jni/actions/workflows/ci.yml)
 [![Maven Central](https://img.shields.io/maven-central/v/org.eclipse.zenoh/zenoh-flat-jni)](https://central.sonatype.com/artifact/org.eclipse.zenoh/zenoh-flat-jni)
 [![License](https://img.shields.io/badge/License-EPL%202.0%20or%20Apache%202.0-blue)](https://www.eclipse.org/legal/epl-2.0/)
 
 Zenoh JNI bindings and Kotlin wrappers for the [Zenoh](https://zenoh.io) pub/sub, store/query and compute framework.
 
-This project provides low-level JNI bindings (Rust) and high-level Kotlin wrappers generated from the `zenoh-flat` Rust crate using [`prebindgen`](https://github.com/ZettaScaleLabs/prebindgen).
+This project provides low-level JNI bindings (Rust) and high-level Kotlin wrappers generated from the `zenoh-flat` Rust crate using [`prebindgen`](https://github.com/milyin/prebindgen).
 
 ## Overview
 
@@ -41,10 +41,16 @@ Or in `pom.xml`:
 ```xml
 <dependency>
     <groupId>org.eclipse.zenoh</groupId>
-    <artifactId>zenoh-flat-jni</artifactId>
+    <artifactId>zenoh-flat-jni-jvm</artifactId>
     <version>1.9.0</version>
 </dependency>
 ```
+
+Note the `-jvm` suffix. Gradle consumers depend on the plain `zenoh-flat-jni`
+coordinate and are redirected to the right variant by Gradle module metadata;
+**Maven ignores that metadata**, so a Maven build must name the platform module
+directly — the root artifact carries metadata only, not the classes or the
+native libraries.
 
 ## Usage
 
@@ -70,18 +76,21 @@ fun main() {
 
 ## Development
 
+Local setup is documented in [DEVELOPMENT.md](DEVELOPMENT.md); the Maven Central
+release pipeline, artifact layouts, verification gates and dry-run procedure are
+documented in [PUBLISHING.md](PUBLISHING.md).
+
 ### Prerequisites
 
-- Rust 1.70+ with JNI support
-- Gradle 7.0+
-- JDK 11+
-- Android SDK (for Android builds)
+- Rust — the version is pinned by `rust-toolchain.toml` (currently 1.97.1) and rustup installs it automatically
+- JDK 11+ (Gradle comes from the committed wrapper)
+- Android NDK r26 and `cargo-ndk` (for Android builds)
 
 ### Build from Source
 
 ```bash
 # Clone the repository with dependencies
-git clone https://github.com/ZettaScaleLabs/zenoh-flat-jni.git
+git clone https://github.com/eclipse-zenoh/zenoh-flat-jni.git
 cd zenoh-flat-jni
 
 # Build Rust library
@@ -100,14 +109,16 @@ To use local versions of `zenoh-flat` and `prebindgen`:
 mkdir -p ~/zenoh-workspace
 cd ~/zenoh-workspace
 
-git clone https://github.com/ZettaScaleLabs/prebindgen.git
-git clone https://github.com/ZettaScaleLabs/zenoh-flat-jni.git
+git clone https://github.com/milyin/prebindgen.git
+git clone https://github.com/eclipse-zenoh/zenoh-flat-jni.git
 
 cd zenoh-flat-jni
 
-# Adjust paths in Cargo.toml (temporarily):
-# zenoh-flat = { version = "1.9.0", path = "../../PREBINDGEN/zenoh-flat", ... }
-# prebindgen = { path = "../../PREBINDGEN/prebindgen/prebindgen" }
+# To build against a local checkout instead of the published/Git sources,
+# point Cargo at it without editing this repository's manifest — e.g. in a
+# workspace-level .cargo/config.toml:
+# [patch."https://github.com/eclipse-zenoh/zenoh-flat.git"]
+# zenoh-flat = { path = "../zenoh-flat" }
 
 cargo build --release
 ```
@@ -129,8 +140,28 @@ cargo fmt --check
 ### Building for Android
 
 ```bash
-./gradlew -Pandroid=true build
+./gradlew assembleRelease verifyAndroidArtifact
 ```
+
+That cross-compiles all four ABIs and packages the AAR. One-time prerequisites,
+as for any cross-compilation:
+
+```bash
+rustup target add armv7-linux-androideabi aarch64-linux-android \
+                  i686-linux-android x86_64-linux-android
+cargo install cargo-ndk --locked --version 4.1.2
+export ANDROID_NDK_HOME=/path/to/android-ndk-r26
+```
+
+`verifyAndroidArtifact` fails unless the AAR carries a manifest, `classes.jar`,
+`R.txt` and all four ABI libraries. The release runs the same
+`buildAndroidLibs` task, so this is not a parallel developer-only path — see
+[PUBLISHING.md](PUBLISHING.md).
+
+The cross-compilation runs every time — Cargo decides what is actually stale, so
+a Rust change is always picked up. (The release's publish job passes
+`-PprebuiltAndroidLibs=true` to package libraries it downloaded as build
+artifacts; that is the only path that skips it.)
 
 ## Architecture
 
@@ -138,11 +169,13 @@ The generated bindings are created via `prebindgen` in the build process:
 
 1. **Rust source** (`zenoh-flat`) marked with `#[prebindgen]` annotations
 2. **Proc-macro** captures annotated items to JSONL format
-3. **`prebindgen::lang::JniGen`** reads JSONL and generates:
+3. **`prebindgen_jni::JniGen`** reads JSONL and generates:
    - Rust JNI wrapper functions
    - Kotlin data classes and enums
 4. **Gradle** packages Rust dylib + Kotlin sources into a JAR
-5. **Maven Central** publishes the multi-platform JAR
+5. **Maven Central** publishes three modules: the root `zenoh-flat-jni`
+   (Gradle module metadata), `zenoh-flat-jni-jvm` (the desktop natives) and
+   `zenoh-flat-jni-android` (the AAR)
 
 ## Integration with zenoh-java
 

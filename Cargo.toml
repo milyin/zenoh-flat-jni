@@ -1,10 +1,10 @@
 [package]
 name = "zenoh-flat-jni"
-version = "1.9.0"
+version = "1.10.2"
 edition = "2021"
 description = "Zenoh JNI bindings and Kotlin wrappers - generated from zenoh-flat via prebindgen"
 license = "EPL-2.0 OR Apache-2.0"
-repository = "https://github.com/ZettaScaleLabs/zenoh-flat-jni"
+repository = "https://github.com/eclipse-zenoh/zenoh-flat-jni"
 homepage = "https://zenoh.io"
 
 [features]
@@ -19,31 +19,38 @@ zenoh-ext = ["dep:zenoh-ext"]
 # (`Reliability`, `CongestionControl::BlockFirst`, …) in lockstep with the
 # zenoh enum variants, so without it the flat↔native conversions go
 # non-exhaustive once Cargo unifies `zenoh` with `unstable`.
-# TODO: Once zenoh-flat is published to crates.io, replace path dep with: { version = "1.9.0", features = ["unstable"] }
-zenoh-flat = { version = "1.9.0", path = "../zenoh-flat", features = ["unstable"] }
+zenoh-flat = { version = "1.10.2", git = "https://github.com/milyin/zenoh-flat.git", rev = "2681106d268f19e31cc8f6f49db30cb4e450bdcb", features = ["unstable"] }
 # Runtime home of the JNI binding helpers and the default `JniBindingError`
-# (`::prebindgen::lang::JniBindingError`) that the generated bindings reference.
-# CI rewrites both local prebindgen paths to its GitHub `main` branch.
-# TODO: Once prebindgen is published to crates.io, replace path dep with version constraint
-prebindgen = { path = "../prebindgen/prebindgen" }
+# (`::prebindgen_jni_runtime::JniBindingError`) that the generated bindings
+# reference. This is the ~350-line leaf crate — a shipped binding library does
+# not depend on the generator.
+prebindgen-jni-runtime = { git = "https://github.com/milyin/prebindgen.git", rev = "fbf8ec9128ec2f337bfc82af38f83520b9741981" }
 # Direct zenoh/zenoh-ext deps for the self-contained ZBytes serialization JNI.
 # Same git rev as zenoh-flat so Cargo unifies the crate instances.
-zenoh = { version = "1.9.0", git = "https://github.com/eclipse-zenoh/zenoh.git", branch = "main", features = ["unstable", "internal", "default"], default-features = false }
-zenoh-ext = { version = "1.9.0", git = "https://github.com/eclipse-zenoh/zenoh.git", branch = "main", features = ["internal"], default-features = false, optional = true }
+zenoh = { version = "1.10.2", git = "https://github.com/eclipse-zenoh/zenoh.git", branch = "main", features = ["unstable", "internal", "default"], default-features = false }
+zenoh-ext = { version = "1.10.2", git = "https://github.com/eclipse-zenoh/zenoh.git", branch = "main", features = ["internal"], default-features = false, optional = true }
+prebindgen-runtime = { git = "https://github.com/milyin/prebindgen.git", rev = "fbf8ec9128ec2f337bfc82af38f83520b9741981" }
 jni = "0.21.1"
 konst = "0.3.17"
 tracing = { version = "0.1", features = ["log"] }
 
 [lib]
 name = "zenoh_flat_jni"
-crate-type = ["staticlib", "dylib"]
+# `cdylib`, not `dylib`: this library is loaded by the JVM, not linked by another
+# Rust crate. cargo-ndk rejects a `dylib` outright ("No usable artifacts produced
+# by cargo"), and on the desktop side cdylib is what a JNI library is meant to be
+# — it exports the extern "C" surface without Rust ABI metadata.
+crate-type = ["staticlib", "cdylib"]
 
 [build-dependencies]
 # Same feature set as the runtime dep so the captured `FEATURES` / cfg-gated
 # `#[prebindgen]` items match what the runtime crate actually compiles.
-# TODO: Once zenoh-flat and prebindgen are published, update to version constraints
-zenoh-flat = { version = "1.9.0", path = "../zenoh-flat", features = ["unstable"] }
-prebindgen = { path = "../prebindgen/prebindgen" }
+zenoh-flat = { version = "1.10.2", git = "https://github.com/milyin/zenoh-flat.git", rev = "2681106d268f19e31cc8f6f49db30cb4e450bdcb", features = ["unstable"] }
+# The generator, post-#371 split: the JNI/Kotlin adapter plus the decl macros
+# (`convert!`, `fun!`, `expand_*!`, …) it shares with the language-agnostic
+# pipeline.
+prebindgen-jni = { git = "https://github.com/milyin/prebindgen.git", rev = "fbf8ec9128ec2f337bfc82af38f83520b9741981" }
+prebindgen-declarations = { git = "https://github.com/milyin/prebindgen.git", rev = "fbf8ec9128ec2f337bfc82af38f83520b9741981" }
 syn = "2"
 
 # panic = "abort" is required on the JNI boundary — a Rust panic crossing
