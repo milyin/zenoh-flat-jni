@@ -4023,6 +4023,7 @@ dependencies = [
 [[package]]
 name = "zenoh-flat"
 version = "1.10.2"
+source = "git+https://github.com/milyin/zenoh-flat.git?rev=2681106d268f19e31cc8f6f49db30cb4e450bdcb#2681106d268f19e31cc8f6f49db30cb4e450bdcb"
 dependencies = [
  "android-logd-logger",
  "prebindgen",

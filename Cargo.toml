@@ -19,7 +19,7 @@ zenoh-ext = ["dep:zenoh-ext"]
 # (`Reliability`, `CongestionControl::BlockFirst`, …) in lockstep with the
 # zenoh enum variants, so without it the flat↔native conversions go
 # non-exhaustive once Cargo unifies `zenoh` with `unstable`.
-zenoh-flat = { version = "1.10.2", path = "../zenoh-flat-b", features = ["unstable"] }
+zenoh-flat = { version = "1.10.2", git = "https://github.com/milyin/zenoh-flat.git", rev = "2681106d268f19e31cc8f6f49db30cb4e450bdcb", features = ["unstable"] }
 # Runtime home of the JNI binding helpers and the default `JniBindingError`
 # (`::prebindgen_jni_runtime::JniBindingError`) that the generated bindings
 # reference. This is the ~350-line leaf crate — a shipped binding library does
@@ -45,7 +45,7 @@ crate-type = ["staticlib", "cdylib"]
 [build-dependencies]
 # Same feature set as the runtime dep so the captured `FEATURES` / cfg-gated
 # `#[prebindgen]` items match what the runtime crate actually compiles.
-zenoh-flat = { version = "1.10.2", path = "../zenoh-flat-b", features = ["unstable"] }
+zenoh-flat = { version = "1.10.2", git = "https://github.com/milyin/zenoh-flat.git", rev = "2681106d268f19e31cc8f6f49db30cb4e450bdcb", features = ["unstable"] }
 # The generator, post-#371 split: the JNI/Kotlin adapter plus the decl macros
 # (`convert!`, `fun!`, `expand_*!`, …) it shares with the language-agnostic
 # pipeline.
