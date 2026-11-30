@@ -49,11 +49,11 @@
 //! (`KeyExpr`, `Session`, `keyexpr_new_try_from`, `open`, …); the Kotlin-side
 //! names are derived from them automatically.
 
+use prebindgen_declarations::{convert, sig};
 use prebindgen_jni::{
-    data_class, enum_class, matching, package, ptr_class, sealed_class, ConstDecl, FunctionDecl,
-    JniGen,
+    data_class, enum_class, expand_param, expand_return, fields, fun, package, param_fields,
+    prelude::JniFunctionOverloads, ptr_class, sealed_class, DeclJniConstant, JniGen,
 };
-use prebindgen_registry::{convert, expand_param, expand_return, fields, fun, sig};
 use syn::parse_quote as pq;
 
 fn fail(context: &str, err: impl std::fmt::Display) -> ! {
@@ -87,18 +87,35 @@ fn strip_flat_class_prefix(class: &str, name: &str) -> String {
 /// factory (no per-preset accessor exists in the source crate):
 /// `ENCODING_<NAME>: String` (canonical form, upstream `Display`) and
 /// `ENCODING_<NAME>_ID: Int` (numeric wire id).
-fn encoding_consts(lower: &str) -> [ConstDecl; 2] {
+fn encoding_consts(lower: &str) -> [DeclJniConstant; 2] {
     let upper = lower.to_uppercase();
     let factory: syn::Ident = syn::parse_str(&format!("encoding_const_{lower}")).unwrap();
     [
-        ConstDecl::named(format!("ENCODING_{upper}"))
+        DeclJniConstant::new(format!("ENCODING_{upper}"))
             .expr(pq!(String), pq!(encoding_to_string(#factory()))),
-        ConstDecl::named(format!("ENCODING_{upper}_ID"))
+        DeclJniConstant::new(format!("ENCODING_{upper}_ID"))
             .expr(pq!(u16), pq!(encoding_get_id(#factory()))),
     ]
 }
 
 fn main() {
+    use prebindgen_jni::{
+        prelude::{JniInputConfigExt, JniInputExpansion as _},
+        JniInputConfig,
+    };
+
+    let borrowed_keyexpr = || {
+        expand_param!(&KeyExpr)
+            .variant_with(JniInputConfig::call("keyexpr_new_try_from").reconstruct())
+            .variant_self()
+    };
+
+    let borrowed_encoding = || {
+        expand_param!(&Encoding)
+            .variant_with(JniInputConfig::call("encoding_new_from_id").reconstruct())
+            .variant_self()
+    };
+
     // Declarations are plain values (`PackageDecl` / class decls / `fun!`
     // decls) handed to `JniGen::package` batch by batch — no typestate
     // cursor, so the long encoding-constant list below is an ordinary loop
@@ -125,11 +142,19 @@ fn main() {
         // Encoding — a companion factory returning a raw handle (a constructor
         // never return-field-decomposes, so the result stays a usable handle rather than
         // a decomposed builder).
-        .constructor(fun!(encoding_new_with_schema))
+        .constructor(
+            fun!(encoding_new_with_schema)
+                .expand_param("e", borrowed_encoding())
+                .expand_return(expand_return!(Encoding).field_self()),
+        )
         // Factories → companion members; `fromId` is also the input variant
         // (see the `expand_param!(Encoding)` declaration below).
-        .constructor(fun!(encoding_new_from_id))
-        .constructor(fun!(encoding_new_from_string));
+        .constructor(
+            fun!(encoding_new_from_id).expand_return(expand_return!(Encoding).field_self()),
+        )
+        .constructor(
+            fun!(encoding_new_from_string).expand_return(expand_return!(Encoding).field_self()),
+        );
 
     // ── Bytes package: ZBytes + Encoding + predefined-encoding consts ────
     // ZBytes canonical input: `payload`/`attachment` params accept a `ByteArray`
@@ -221,7 +246,7 @@ fn main() {
         }
     }
 
-    let mut jni = JniGen::builder()
+    let jni = JniGen::builder()
         // zenoh-flat's captured `#[prebindgen]` items — the single source of
         // this binding.
         .source(zenoh_flat::PREBINDGEN_OUT_DIR)
@@ -287,17 +312,45 @@ fn main() {
                         // Constructors → companion factories returning `Result<KeyExpr, Error>`;
                         // `tryFrom` is also the build-from-String input variant
                         // (see `expand_param!(KeyExpr)` below).
-                        .constructor(fun!(keyexpr_new_try_from))
-                        .constructor(fun!(keyexpr_new_autocanonize))
+                        .constructor(
+                            fun!(keyexpr_new_try_from)
+                                .expand_return(expand_return!(KeyExpr).field_self()),
+                        )
+                        .constructor(
+                            fun!(keyexpr_new_autocanonize)
+                                .expand_return(expand_return!(KeyExpr).field_self()),
+                        )
                         // `a` is a `&KeyExpr` (string-or-handle); split it so
                         // `join(a: KeyExpr, b: String)` is an idiomatic overload.
-                        .constructor(fun!(keyexpr_new_join).split_on_param("a"))
-                        .constructor(fun!(keyexpr_new_concat).split_on_param("a"))
+                        .constructor(
+                            fun!(keyexpr_new_join)
+                                .expand_return(expand_return!(KeyExpr).field_self())
+                                .expand_param("a", borrowed_keyexpr())
+                                .split_on_param("a"),
+                        )
+                        .constructor(
+                            fun!(keyexpr_new_concat)
+                                .expand_return(expand_return!(KeyExpr).field_self())
+                                .expand_param("a", borrowed_keyexpr())
+                                .split_on_param("a"),
+                        )
                         // Consumer methods: the receiver key-expr is `this`; the other
                         // param accepts a String (built via the default param variants below).
-                        .method(fun!(keyexpr_intersects).split_on_param("b"))
-                        .method(fun!(keyexpr_includes).split_on_param("b"))
-                        .method(fun!(keyexpr_relation_to).split_on_param("b")),
+                        .method(
+                            fun!(keyexpr_intersects)
+                                .expand_param("b", borrowed_keyexpr())
+                                .split_on_param("b"),
+                        )
+                        .method(
+                            fun!(keyexpr_includes)
+                                .expand_param("b", borrowed_keyexpr())
+                                .split_on_param("b"),
+                        )
+                        .method(
+                            fun!(keyexpr_relation_to)
+                                .expand_param("b", borrowed_keyexpr())
+                                .split_on_param("b"),
+                        ),
                 )
                 .class(enum_class!(SetIntersectionLevel)),
         )
@@ -428,6 +481,13 @@ fn main() {
                 .field(fun!(encoding_get_id))
                 .field(fun!(encoding_get_schema)),
         )
+        .expand(
+            expand_param!(Option<&Encoding>).optional(
+                expand_param!(&Encoding)
+                    .variant_with(JniInputConfig::call("encoding_new_from_id").reconstruct())
+                    .variant_self(),
+            ),
+        )
         // ── Time ──────────────────────────────────────────────────────────
         // A timestamp is a plain VALUE in zenoh-flat (NTP64 component + the
         // originating node id), so it crosses as a flat data class — its fields
@@ -485,23 +545,32 @@ fn main() {
                         // canonical output below is for).
                         .method(
                             fun!(sample_get_key_expr)
-                                .expand_return(expand_return!(KeyExpr).field_self()),
+                                .expand_return(expand_return!(KeyExpr).field_self_cloned()),
                         )
-                        .method(fun!(sample_get_payload))
+                        .method(
+                            fun!(sample_get_payload)
+                                .expand_return(expand_return!(ZBytes).field_self_cloned()),
+                        )
                         .method(
                             fun!(sample_get_encoding)
-                                .expand_return(expand_return!(Encoding).field_self()),
+                                .expand_return(expand_return!(Encoding).field_self_cloned()),
                         )
                         .method(fun!(sample_get_kind))
                         .method(fun!(sample_get_timestamp))
                         .method(fun!(sample_get_express))
                         .method(fun!(sample_get_priority))
                         .method(fun!(sample_get_congestion_control))
-                        .method(fun!(sample_get_attachment))
+                        .method(
+                            fun!(sample_get_attachment)
+                                .expand_return(expand_return!(ZBytes).field_self_cloned()),
+                        )
                         .method(fun!(sample_get_reliability))
                         .method(fun!(sample_get_source_info))
                         // Fetched on demand — see the `time` package above.
-                        .method(fun!(sample_get_timestamp_stack)),
+                        .method(
+                            fun!(sample_get_timestamp_stack)
+                                .expand_return(expand_return!(TimestampStack).field_self_cloned()),
+                        ),
                 )
                 // Standalone sample constructors (callable from Kotlin); consumed by handle.
                 .fun(fun!(sample_new_put))
@@ -519,7 +588,7 @@ fn main() {
         // a slot on every sample would be paid for by every delivery to serve
         // almost none. It is reachable instead through `sample.timestampStack()`
         // — one extra crossing, on the rare call that wants it.
-        .expand(expand_return!(Sample).fields_self_into(
+        .expand(expand_return!(Sample).fields_into(
             fields!(sample_into_struct).field("timestamp_stack", expand_return!(TimestampStack)),
         ))
         // ── Pub/Sub ───────────────────────────────────────────────────────
@@ -626,17 +695,37 @@ fn main() {
                         // finalizes the reply stream (same as the SDKs' former
                         // finalize()), so the querier's get completes.
                         .gc_managed()
-                        .method(fun!(query_get_key_expr))
+                        .method(
+                            fun!(query_get_key_expr)
+                                .expand_return(expand_return!(KeyExpr).field_self_cloned()),
+                        )
                         .method(fun!(query_get_parameters))
-                        .method(fun!(query_get_payload))
-                        .method(fun!(query_get_encoding))
-                        .method(fun!(query_get_attachment))
+                        .method(
+                            fun!(query_get_payload)
+                                .expand_return(expand_return!(ZBytes).field_self_cloned()),
+                        )
+                        .method(
+                            fun!(query_get_encoding)
+                                .expand_return(expand_return!(Encoding).field_self_cloned()),
+                        )
+                        .method(
+                            fun!(query_get_attachment)
+                                .expand_return(expand_return!(ZBytes).field_self_cloned()),
+                        )
                         .method(fun!(query_get_accepts_replies))
                         // Reply ops on the owned/borrowed query handle →
                         // `query.replySuccess(...)` / `replyError` / `replyDelete`.
-                        .method(fun!(query_reply_success).split_on_param("key_expr"))
+                        .method(
+                            fun!(query_reply_success)
+                                .expand_param("key_expr", borrowed_keyexpr())
+                                .split_on_param("key_expr"),
+                        )
                         .method(fun!(query_reply_error))
-                        .method(fun!(query_reply_delete).split_on_param("key_expr"))
+                        .method(
+                            fun!(query_reply_delete)
+                                .expand_param("key_expr", borrowed_keyexpr())
+                                .split_on_param("key_expr"),
+                        )
                         // `query_reply_sample` takes the sample by owned handle
                         // (Sample's canonical input is identity).
                         .method(fun!(query_reply_sample)),
@@ -644,11 +733,20 @@ fn main() {
                 // ── Reply / ReplyError ────────────────────────────────────────
                 .class(
                     ptr_class!(ReplyError)
-                        .method(fun!(reply_error_get_payload))
-                        .method(fun!(reply_error_get_encoding))
+                        .method(
+                            fun!(reply_error_get_payload)
+                                .expand_return(expand_return!(ZBytes).field_self_cloned()),
+                        )
+                        .method(
+                            fun!(reply_error_get_encoding)
+                                .expand_return(expand_return!(Encoding).field_self_cloned()),
+                        )
                         // On demand, like a sample's — and likewise absent from
                         // the canonical output below.
-                        .method(fun!(reply_error_get_timestamp_stack)),
+                        .method(
+                            fun!(reply_error_get_timestamp_stack)
+                                .expand_return(expand_return!(TimestampStack).field_self_cloned()),
+                        ),
                 )
                 .class(
                     ptr_class!(Reply)
@@ -659,11 +757,11 @@ fn main() {
                         .method(fun!(reply_is_ok))
                         .method(
                             fun!(reply_get_sample)
-                                .expand_return(expand_return!(Sample).field_self()),
+                                .expand_return(expand_return!(Sample).field_self_cloned()),
                         )
                         .method(
                             fun!(reply_get_err)
-                                .expand_return(expand_return!(ReplyError).field_self()),
+                                .expand_return(expand_return!(ReplyError).field_self_cloned()),
                         ),
                 ),
         )
@@ -679,9 +777,15 @@ fn main() {
             expand_return!(Query)
                 .field(fun!(query_get_key_expr))
                 .field(fun!(query_get_parameters))
-                .field(fun!(query_get_payload))
+                .field(
+                    fun!(query_get_payload)
+                        .expand_return(expand_return!(ZBytes).field_self_cloned()),
+                )
                 .field(fun!(query_get_encoding))
-                .field(fun!(query_get_attachment))
+                .field(
+                    fun!(query_get_attachment)
+                        .expand_return(expand_return!(ZBytes).field_self_cloned()),
+                )
                 .field(fun!(query_get_accepts_replies))
                 .field_self(),
         )
@@ -689,7 +793,10 @@ fn main() {
         // one crossing — payload -> ByteArray, encoding -> String.
         .expand(
             expand_return!(ReplyError)
-                .field(fun!(reply_error_get_payload))
+                .field(
+                    fun!(reply_error_get_payload)
+                        .expand_return(expand_return!(ZBytes).field_self_cloned()),
+                )
                 .field(fun!(reply_error_get_encoding)),
         )
         // Reply canonical output: the whole reply decomposed in ONE crossing
@@ -704,7 +811,15 @@ fn main() {
             expand_return!(Reply)
                 .field(fun!(reply_get_replier_id))
                 .field(fun!(reply_is_ok))
-                .field(fun!(reply_get_sample))
+                .field(
+                    fun!(reply_get_sample).expand_return(expand_return!(Sample).field(
+                        fun!(sample_to_struct).expand_return(
+                            expand_return!(SampleStruct).fields_into(
+                                fields!().field("timestamp_stack", expand_return!(TimestampStack)),
+                            ),
+                        ),
+                    )),
+                )
                 .field(fun!(reply_get_err)),
         )
         // ── Liveliness + Session ──────────────────────────────────────────
@@ -724,13 +839,24 @@ fn main() {
                     .method(fun!(session_get_zid))
                     .method(fun!(session_declare_publisher).split_on_param("key_expr"))
                     .method(fun!(session_declare_advanced_publisher).split_on_param("key_expr"))
-                    .method(fun!(session_put).split_on_param("key_expr"))
-                    .method(fun!(session_delete).split_on_param("key_expr"))
+                    .method(
+                        fun!(session_put)
+                            .expand_param("key_expr", borrowed_keyexpr())
+                            .split_on_param("key_expr"),
+                    )
+                    .method(
+                        fun!(session_delete)
+                            .expand_param("key_expr", borrowed_keyexpr())
+                            .split_on_param("key_expr"),
+                    )
                     .method(fun!(session_declare_subscriber).split_on_param("key_expr"))
                     .method(fun!(session_declare_advanced_subscriber).split_on_param("key_expr"))
                     .method(fun!(session_declare_querier).split_on_param("key_expr"))
                     .method(fun!(session_declare_queryable).split_on_param("key_expr"))
-                    .method(fun!(session_declare_keyexpr))
+                    .method(
+                        fun!(session_declare_keyexpr)
+                            .expand_return(expand_return!(KeyExpr).field_self()),
+                    )
                     // Undeclaring needs the declared handle, not a string — opt its
                     // key_expr param out of the (String-building) default param variants.
                     .method(
@@ -739,7 +865,10 @@ fn main() {
                     )
                     // `session.get(...)` takes a whole `Selector` value (key expr
                     // + parameters), so there is no key-expr param to split on.
-                    .method(fun!(session_get))
+                    .method(fun!(session_get).expand_param(
+                        "selector",
+                        expand_param!(Selector).variant_record(param_fields!()),
+                    ))
                     // `Vec<ZenohId>`: ZenohId is a data class, so these return
                     // `List<ZenohId>` via the normal Vec converter. Named to drop
                     // the `get` prefix (`peersZid` / `routersZid`).
@@ -747,54 +876,14 @@ fn main() {
                     .method(fun!(session_get_routers_zid))
                     // Liveliness ops also take `&Session` first → Session methods.
                     .method(fun!(liveliness_declare_token).split_on_param("key_expr"))
-                    .method(fun!(liveliness_get).split_on_param("key_expr"))
+                    .method(
+                        fun!(liveliness_get)
+                            .expand_param("key_expr", borrowed_keyexpr())
+                            .split_on_param("key_expr"),
+                    )
                     .method(fun!(liveliness_declare_subscriber).split_on_param("key_expr")),
             ),
         );
-
-    // zenoh-flat's `encoding_const_*` `&'static Encoding` loaning factories
-    // are superseded here by the `ENCODING_*` consts above — acknowledge the
-    // whole naming family so the generator doesn't warn about undeclared
-    // functions.
-    jni = jni.ignore(matching(|name| name.starts_with("encoding_const_")));
-
-    // The remaining flat functions are intentionally outside this binding
-    // surface. Handle classes already provide close/take lifecycle operations;
-    // the SDK retains its declared key expression/entity metadata; and the Vec
-    // ZBytes constructor is the canonical ByteArray input path. Acknowledge the
-    // exclusions explicitly so newly added source functions remain visible as
-    // generation warnings instead of being lost in a standing warning list.
-    for name in [
-        // Advanced pub/sub lifecycle/metadata: the gc_managed handle's close
-        // (drop = undeclare) covers these, as for the regular pub/sub fns.
-        "advanced_publisher_get_id",
-        "advanced_publisher_get_key_expr",
-        "advanced_publisher_undeclare",
-        "advanced_subscriber_get_id",
-        "advanced_subscriber_get_key_expr",
-        "advanced_subscriber_undeclare",
-        "matching_listener_undeclare",
-        "sample_miss_listener_undeclare",
-        "liveliness_undeclare_token",
-        "publisher_get_id",
-        "publisher_get_key_expr",
-        "publisher_undeclare",
-        "querier_get_id",
-        "querier_get_key_expr",
-        "querier_undeclare",
-        "queryable_get_id",
-        "queryable_get_key_expr",
-        "queryable_undeclare",
-        "session_close",
-        "session_is_closed",
-        "session_new_timestamp",
-        "subscriber_get_id",
-        "subscriber_get_key_expr",
-        "subscriber_undeclare",
-        "zbytes_new_from_slice",
-    ] {
-        jni = jni.ignore(FunctionDecl::new(syn::parse_str(name).unwrap()));
-    }
 
     // ── Outputs ───────────────────────────────────────────────────────────
     // Resolve the declared surface against the source items and write both
@@ -825,23 +914,17 @@ fn main() {
     let kotlin_root = std::path::Path::new(&crate_dir)
         .join("kotlin")
         .join("generated");
-    // The root is generator-owned: `write_kotlin` deletes and recreates it,
-    // so no consumer-side cleanup is needed.
+    // The generator overwrites current paths, so remove obsolete generated
+    // files before writing the new output inventory.
+    match std::fs::remove_dir_all(&kotlin_root) {
+        Ok(()) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => fail("clean generated Kotlin failed", err),
+    }
     for path in match generation.write_kotlin(&kotlin_root) {
         Ok(paths) => paths,
         Err(err) => fail("write_kotlin failed", err),
     } {
         println!("cargo:warning=Wrote {}", path.display());
-    }
-
-    // The resolved-surface report: committed next to the regen so a decl's
-    // effect is reviewable without reading generated Kotlin.
-    if let Err(err) = std::fs::write(
-        std::path::Path::new(&crate_dir)
-            .join("kotlin")
-            .join("REPORT.md"),
-        generation.report(),
-    ) {
-        fail("write REPORT.md failed", err);
     }
 }

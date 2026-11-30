@@ -19,16 +19,17 @@ zenoh-ext = ["dep:zenoh-ext"]
 # (`Reliability`, `CongestionControl::BlockFirst`, …) in lockstep with the
 # zenoh enum variants, so without it the flat↔native conversions go
 # non-exhaustive once Cargo unifies `zenoh` with `unstable`.
-zenoh-flat = { version = "1.10.2", git = "https://github.com/eclipse-zenoh/zenoh-flat.git", branch = "main", features = ["unstable"] }
+zenoh-flat = { version = "1.10.2", path = "../zenoh-flat-b", features = ["unstable"] }
 # Runtime home of the JNI binding helpers and the default `JniBindingError`
 # (`::prebindgen_jni_runtime::JniBindingError`) that the generated bindings
 # reference. This is the ~350-line leaf crate — a shipped binding library does
 # not depend on the generator.
-prebindgen-jni-runtime = "0.5.1"
+prebindgen-jni-runtime = { git = "https://github.com/milyin/prebindgen.git", rev = "fbf8ec9128ec2f337bfc82af38f83520b9741981" }
 # Direct zenoh/zenoh-ext deps for the self-contained ZBytes serialization JNI.
 # Same git rev as zenoh-flat so Cargo unifies the crate instances.
 zenoh = { version = "1.10.2", git = "https://github.com/eclipse-zenoh/zenoh.git", branch = "main", features = ["unstable", "internal", "default"], default-features = false }
 zenoh-ext = { version = "1.10.2", git = "https://github.com/eclipse-zenoh/zenoh.git", branch = "main", features = ["internal"], default-features = false, optional = true }
+prebindgen-runtime = { git = "https://github.com/milyin/prebindgen.git", rev = "fbf8ec9128ec2f337bfc82af38f83520b9741981" }
 jni = "0.21.1"
 konst = "0.3.17"
 tracing = { version = "0.1", features = ["log"] }
@@ -44,12 +45,12 @@ crate-type = ["staticlib", "cdylib"]
 [build-dependencies]
 # Same feature set as the runtime dep so the captured `FEATURES` / cfg-gated
 # `#[prebindgen]` items match what the runtime crate actually compiles.
-zenoh-flat = { version = "1.10.2", git = "https://github.com/eclipse-zenoh/zenoh-flat.git", branch = "main", features = ["unstable"] }
+zenoh-flat = { version = "1.10.2", path = "../zenoh-flat-b", features = ["unstable"] }
 # The generator, post-#371 split: the JNI/Kotlin adapter plus the decl macros
 # (`convert!`, `fun!`, `expand_*!`, …) it shares with the language-agnostic
 # pipeline.
-prebindgen-jni = "0.5.1"
-prebindgen-registry = "0.5.1"
+prebindgen-jni = { git = "https://github.com/milyin/prebindgen.git", rev = "fbf8ec9128ec2f337bfc82af38f83520b9741981" }
+prebindgen-declarations = { git = "https://github.com/milyin/prebindgen.git", rev = "fbf8ec9128ec2f337bfc82af38f83520b9741981" }
 syn = "2"
 
 # panic = "abort" is required on the JNI boundary — a Rust panic crossing
