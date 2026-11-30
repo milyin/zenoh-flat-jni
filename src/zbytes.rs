@@ -13,15 +13,48 @@
 //
 
 use jni::{
-    objects::{AutoLocal, JByteArray, JClass, JList, JMap, JObject, JObjectArray, JString, JValue},
-    sys::jobject,
+    objects::{
+        AutoLocal, GlobalRef, JByteArray, JClass, JList, JMap, JMethodID, JObject, JObjectArray,
+        JString, JValue,
+    },
+    signature::ReturnType,
+    sys::{jobject, jvalue},
     JNIEnv,
 };
+use std::sync::OnceLock;
 use zenoh::bytes::ZBytes;
 use zenoh_ext::{VarInt, ZDeserializeError, ZDeserializer, ZSerializer};
 
 struct SerializationError(String);
 type JResult<T> = Result<T, SerializationError>;
+
+const HANDLER_CLASS: &str = "io/zenoh/jni/JniErrorHandler";
+const HANDLER_METHOD: &str = "run";
+const HANDLER_SIGNATURE: &str = "(Ljava/lang/String;)Ljava/lang/Object;";
+
+struct ErrorHandlerMethod {
+    interface: GlobalRef,
+    method: JMethodID,
+}
+
+static ERROR_HANDLER_METHOD: OnceLock<ErrorHandlerMethod> = OnceLock::new();
+
+fn resolve_error_handler_method(
+    env: &mut JNIEnv,
+    receiver: &JObject,
+) -> jni::errors::Result<Option<ErrorHandlerMethod>> {
+    // FindClass uses the defining loader of the Serialization native entry
+    // point. Pin that interface, never a consumer's concrete handler class.
+    let interface = env.find_class(HANDLER_CLASS)?;
+    if !env.is_instance_of(receiver, &interface)? {
+        return Ok(None);
+    }
+    let method = env.get_method_id(&interface, HANDLER_METHOD, HANDLER_SIGNATURE)?;
+    Ok(Some(ErrorHandlerMethod {
+        interface: env.new_global_ref(&interface)?,
+        method,
+    }))
+}
 
 /// Deliver a fresh binding failure to the actual handler receiver. A JVM
 /// exception from an earlier upcall, or from the handler, stays pending.
@@ -33,12 +66,50 @@ fn signal_error(env: &mut JNIEnv, on_error: &JObject, error: &SerializationError
         return;
     };
     let message = JObject::from(message);
-    // Keep the object-returning handler descriptor and the original native
-    // sentinel return. Checked JNI dispatch resolves this receiver's method.
+    if !on_error.is_null() {
+        if ERROR_HANDLER_METHOD.get().is_none() {
+            match resolve_error_handler_method(env, on_error) {
+                Ok(Some(resolved)) => {
+                    // Publish only a completed lookup. A concurrent resolver
+                    // may win, so validate the published entry below.
+                    let _ = ERROR_HANDLER_METHOD.set(resolved);
+                }
+                Ok(None) => {}
+                Err(_) if env.exception_check().unwrap_or(true) => return,
+                Err(_) => {}
+            }
+        }
+        if let Some(cached) = ERROR_HANDLER_METHOD.get() {
+            let interface: &JClass<'_> = cached.interface.as_obj().into();
+            match env.is_instance_of(on_error, interface) {
+                Ok(true) => {
+                    // The pinned interface defines this ID and the JVM has
+                    // verified this receiver implements that exact class.
+                    // GetMethodID checked the descriptor, and the argument is
+                    // a String. Virtual dispatch still uses the actual handler.
+                    let _ = unsafe {
+                        env.call_method_unchecked(
+                            on_error,
+                            cached.method,
+                            ReturnType::Object,
+                            &[jvalue {
+                                l: message.as_raw(),
+                            }],
+                        )
+                    };
+                    return;
+                }
+                Ok(false) => {}
+                Err(_) if env.exception_check().unwrap_or(true) => return,
+                Err(_) => {}
+            }
+        }
+    }
+    // A mismatched loader/receiver never uses the cached ID.
     let _ = env.call_method(
         on_error,
-        "run",
-        "(Ljava/lang/String;)Ljava/lang/Object;",
+        HANDLER_METHOD,
+        HANDLER_SIGNATURE,
         &[JValue::Object(&message)],
     );
 }
