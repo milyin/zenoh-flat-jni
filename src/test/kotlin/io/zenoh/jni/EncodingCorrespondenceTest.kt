@@ -58,6 +58,16 @@ class EncodingCorrespondenceTest {
     }
 
     @Test
+    fun allPredefinedPairsMatchTheNativeTable() {
+        val predefined = EncodingCodec.idToName - EncodingCodec.CUSTOM_ENCODING_ID
+        assertEquals((0..52).toSet(), predefined.keys)
+        for ((id, name) in predefined) {
+            assertEquals(nativeRender(id, null), name, "name for ID $id")
+            assertEquals(id, nativeParse(name).first, "ID for $name")
+        }
+    }
+
+    @Test
     fun renderMatchesNativeAcrossIdRange() {
         val ids = (0..64) + listOf(1000, 0xFFFE, 0xFFFF)
         for (id in ids) {
