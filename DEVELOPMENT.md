@@ -102,48 +102,22 @@ sed -i 's|// includeBuild|includeBuild|' settings.gradle.kts
 
 ## Dependency Management
 
-### Where the dependencies come from
+This fork pins both copies of Flat to the same Git commit with defaults
+and `unstable` enabled. Host capture uses the JNI generator and shared
+declarations. Target code uses both runtime crates. All prebindgen packages
+must come from the same Git revision, including Flat’s capture macro.
+Development builds can still display version 0.5.1. Check the source IDs.
 
-Nothing needs to sit next to this repository. The generator is a published
-crate, and the zenoh side is declared the way every zenoh binding declares it:
-
-```toml
-# [dependencies] and [build-dependencies]
-zenoh-flat = { version = "1.9.0", git = "https://github.com/eclipse-zenoh/zenoh-flat.git", branch = "main", features = ["unstable"] }
-prebindgen-jni = "0.5"          # build-dependency, from crates.io
-prebindgen-registry = "0.5"     # build-dependency, from crates.io
-prebindgen-jni-runtime = "0.5"  # runtime, from crates.io
+```bash
+cargo tree --locked -e normal,build --depth 1 -f '{p} [{f}]'
+cargo tree --locked -i prebindgen-proc-macro
+cargo build --locked --release
 ```
 
-### Building against a local checkout
-
-Do not edit this repository's manifest for that — a modified `Cargo.toml`
-invalidates the committed `Cargo.lock`, which release builds consume with
-`--locked`. Override the source from outside instead, e.g. in a
-workspace-level `.cargo/config.toml` that sits above every repository you have
-checked out:
-
-```toml
-[patch."https://github.com/eclipse-zenoh/zenoh-flat.git"]
-zenoh-flat = { path = "zenoh-flat" }
-
-[patch.crates-io]
-prebindgen-jni = { path = "prebindgen/prebindgen-jni" }
-prebindgen-registry = { path = "prebindgen/prebindgen-registry" }
-prebindgen-jni-runtime = { path = "prebindgen/prebindgen-jni-runtime" }
-```
-
-### Published Versions (CI/Release)
-
-Nothing has to sit next to this repository any more. `prebindgen-*` comes from
-crates.io as a version constraint, and `zenoh`, `zenoh-ext` and `zenoh-flat` are
-Git dependencies on `branch = "main"` — the shape every zenoh binding uses. A
-bare clone therefore builds.
-
-Which commit of each of those a build actually resolves is fixed by the
-committed `Cargo.lock`, which the shared lockfile-sync bot keeps aligned with
-Zenoh's own. Release builds run `--locked`, so a lockfile that no longer matches
-the manifest fails the build rather than resolving something else.
+No sibling clones or Cargo patches are needed. When updating, change both
+Flat entries and match all four direct prebindgen revisions to that Flat
+manifest. Inspect the lock diff before committing it. Keep the two
+[generated outputs and the binding notes](kotlin/REPORT.md) in sync.
 
 ## Testing
 
@@ -210,9 +184,8 @@ When you push commits or create pull requests, GitHub Actions will automatically
 
 ### "Cannot find zenoh-flat" or "Cannot find prebindgen"
 
-Make sure the path dependencies are correct in `Cargo.toml`. They should point to:
-- `../zenoh-flat` (or adjust to your actual path)
-- `../prebindgen/prebindgen`
+Check Git access to the pinned HTTPS repositories and run
+`cargo fetch --locked` before building offline.
 
 ### Gradle says "Cannot resolve org.eclipse.zenoh:zenoh-flat-jni"
 
@@ -261,5 +234,5 @@ which makes it impossible to prove which repository supplied an artifact.
 
 - [Zenoh](https://zenoh.io/)
 - [prebindgen](https://github.com/milyin/prebindgen)
-- [zenoh-flat](https://github.com/milyin/prebindgen/tree/main/zenoh-flat)
+- [zenoh-flat](https://github.com/milyin/zenoh-flat)
 - [zenoh-java](https://github.com/eclipse-zenoh/zenoh-java)

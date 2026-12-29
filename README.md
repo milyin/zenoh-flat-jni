@@ -14,7 +14,7 @@ The Zenoh Flat JNI library generates multi-language FFI bindings from a single a
 
 - **Rust JNI layer** (`src/`) - Native bindings to Zenoh APIs
 - **Kotlin wrappers** (`kotlin/`) - Type-safe Kotlin classes for JVM and Android
-- **Generated Kotlin** (`generated-kotlin/`) - Auto-generated Kotlin sources from `prebindgen`
+- **Generated Kotlin** (`kotlin/generated/`) - Auto-generated Kotlin sources from `prebindgen`
 
 ## Features
 
@@ -100,28 +100,11 @@ cargo build --release
 ./gradlew build
 ```
 
-#### Local Development with Workspace
+#### Development dependencies
 
-To use local versions of `zenoh-flat` and `prebindgen`:
-
-```bash
-# Ensure you have the PREBINDGEN workspace checked out locally
-mkdir -p ~/zenoh-workspace
-cd ~/zenoh-workspace
-
-git clone https://github.com/milyin/prebindgen.git
-git clone https://github.com/eclipse-zenoh/zenoh-flat-jni.git
-
-cd zenoh-flat-jni
-
-# To build against a local checkout instead of the published/Git sources,
-# point Cargo at it without editing this repository's manifest — e.g. in a
-# workspace-level .cargo/config.toml:
-# [patch."https://github.com/eclipse-zenoh/zenoh-flat.git"]
-# zenoh-flat = { path = "../zenoh-flat" }
-
-cargo build --release
-```
+Run `cargo build --locked --release` in this fork. Cargo fetches the
+pinned Flat and prebindgen Git revisions. See [dependency management](DEVELOPMENT.md#dependency-management)
+and the [callback migration notes](kotlin/REPORT.md) before updating them.
 
 ### Testing
 

@@ -32,3 +32,20 @@ pub fn duration_to_millis(d: Duration) -> Result<u64, String> {
     u64::try_from(d.as_millis())
         .map_err(|_| "duration does not fit in u64 milliseconds".to_string())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn round_trip_millisecond_range_below_the_optional_sentinel() {
+        for ms in [0, 1, 86_400_001, u64::MAX - 1] {
+            assert_eq!(duration_to_millis(duration_from_millis(ms)), Ok(ms));
+        }
+    }
+
+    #[test]
+    fn reject_millisecond_overflow() {
+        assert!(duration_to_millis(Duration::MAX).is_err());
+    }
+}
