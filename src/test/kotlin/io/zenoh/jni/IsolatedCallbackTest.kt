@@ -9,6 +9,7 @@ import io.zenoh.jni.session.Session
 import java.io.File
 import java.net.ServerSocket
 import java.net.URLClassLoader
+import java.util.concurrent.CompletableFuture
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
 import kotlin.test.Test
@@ -21,30 +22,21 @@ class IsolatedCallbackTest {
             .map { File(it.protectionDomain.codeSource.location.toURI()).path }
             .distinct().joinToString(File.pathSeparator)
         val java = File(System.getProperty("java.home"), "bin/java")
-        val log = File.createTempFile("zenoh-isolated-callback-", ".log")
+        val process = ProcessBuilder(
+            java.path, "-Xcheck:jni", "-Djava.library.path=${System.getProperty("java.library.path")}",
+            "-cp", classpath, "io.zenoh.jni.IsolatedCallbackProbe",
+        ).redirectErrorStream(true).start()
         try {
-            val builder = ProcessBuilder(
-                java.path, "-Xcheck:jni", "-Djava.library.path=${System.getProperty("java.library.path")}",
-                "-cp", classpath,
-                "io.zenoh.jni.IsolatedCallbackProbe",
-            ).redirectErrorStream(true).redirectOutput(log)
-            if (System.getProperty("os.name") == "Mac OS X") {
-                builder.environment()["DYLD_PRINT_LIBRARIES"] = "1"
-            }
-            val process = builder.start()
-            try {
-                assertTrue(process.waitFor(45, TimeUnit.SECONDS), "isolated callback JVM timed out")
-                val output = log.readText()
-                output.lineSequence().filter {
-                    it.contains("zenoh_flat_jni") || it.contains("isolated callback PASS")
-                }.forEach(::println)
-                assertTrue(process.exitValue() == 0 && output.contains("isolated callback PASS"), output)
-                assertTrue(!output.contains("WARNING in native method"), output)
-            } finally {
-                if (process.isAlive) process.destroyForcibly()
-            }
+            // Drain while waiting so even a long checked-JNI diagnostic cannot block the child.
+            val log = CompletableFuture.supplyAsync { process.inputStream.bufferedReader().use { it.readText() } }
+            assertTrue(process.waitFor(45, TimeUnit.SECONDS), "isolated callback JVM timed out")
+            val output = log.get(5, TimeUnit.SECONDS)
+            assertTrue(process.exitValue() == 0 && output.contains("isolated callback PASS"),
+                "worker JVM exited with ${process.exitValue()}\n$output")
+            assertTrue(!output.contains("WARNING in native method") && !output.contains("WARNING: JNI"), output)
+            print(output)
         } finally {
-            log.delete()
+            if (process.isAlive) process.destroyForcibly()
         }
     }
 }

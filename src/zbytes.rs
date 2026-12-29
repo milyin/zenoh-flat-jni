@@ -507,10 +507,10 @@ enum KotlinType {
     Triple(Box<KotlinType>, Box<KotlinType>, Box<KotlinType>),
 }
 
-fn decode_ktype(env: &mut JNIEnv, ktype: JObject) -> JResult<KotlinType> {
+fn decode_ktype(env: &mut JNIEnv, ktype: &JObject) -> JResult<KotlinType> {
     let classifier_obj = env
         .call_method(
-            &ktype,
+            ktype,
             "getClassifier",
             "()Lkotlin/reflect/KClassifier;",
             &[],
@@ -523,8 +523,9 @@ fn decode_ktype(env: &mut JNIEnv, ktype: JObject) -> JResult<KotlinType> {
     let kclass_class = env
         .find_class("kotlin/reflect/KClass")
         .map_err(|err| err.to_string())?;
+    let kclass_class = env.auto_local(kclass_class);
     let is_kclass = env
-        .is_instance_of(&classifier_obj, kclass_class)
+        .is_instance_of(&classifier_obj, &*kclass_class)
         .map_err(|err| err.to_string())?;
     if !is_kclass {
         return Err("KType classifier is not a KClass".to_string());
@@ -539,8 +540,9 @@ fn decode_ktype(env: &mut JNIEnv, ktype: JObject) -> JResult<KotlinType> {
         .map_err(|err| err.to_string())?
         .l()
         .map_err(|err| err.to_string())?;
+    let qualified_name_jobject = env.auto_local(JString::from(qualified_name_jobject));
     let qualified_name: String = env
-        .get_string(&JString::from(qualified_name_jobject))
+        .get_string(&qualified_name_jobject)
         .map_err(|err| err.to_string())?
         .into();
 
@@ -558,21 +560,21 @@ fn decode_ktype(env: &mut JNIEnv, ktype: JObject) -> JResult<KotlinType> {
         "kotlin.UShort" => Ok(KotlinType::UShort),
         "kotlin.UInt" => Ok(KotlinType::UInt),
         "kotlin.ULong" => Ok(KotlinType::ULong),
-        "kotlin.collections.List" => Ok(KotlinType::List(Box::new(decode_ktype_arg(
-            env, &ktype, 0,
-        )?))),
+        "kotlin.collections.List" => {
+            Ok(KotlinType::List(Box::new(decode_ktype_arg(env, ktype, 0)?)))
+        }
         "kotlin.collections.Map" => Ok(KotlinType::Map(
-            Box::new(decode_ktype_arg(env, &ktype, 0)?),
-            Box::new(decode_ktype_arg(env, &ktype, 1)?),
+            Box::new(decode_ktype_arg(env, ktype, 0)?),
+            Box::new(decode_ktype_arg(env, ktype, 1)?),
         )),
         "kotlin.Pair" => Ok(KotlinType::Pair(
-            Box::new(decode_ktype_arg(env, &ktype, 0)?),
-            Box::new(decode_ktype_arg(env, &ktype, 1)?),
+            Box::new(decode_ktype_arg(env, ktype, 0)?),
+            Box::new(decode_ktype_arg(env, ktype, 1)?),
         )),
         "kotlin.Triple" => Ok(KotlinType::Triple(
-            Box::new(decode_ktype_arg(env, &ktype, 0)?),
-            Box::new(decode_ktype_arg(env, &ktype, 1)?),
-            Box::new(decode_ktype_arg(env, &ktype, 2)?),
+            Box::new(decode_ktype_arg(env, ktype, 0)?),
+            Box::new(decode_ktype_arg(env, ktype, 1)?),
+            Box::new(decode_ktype_arg(env, ktype, 2)?),
         )),
         _ => Err(format!("Unsupported type: {qualified_name}")),
     }
@@ -584,6 +586,8 @@ fn decode_ktype_arg(env: &mut JNIEnv, ktype: &JObject, idx: i32) -> JResult<Kotl
         .map_err(|err| err.to_string())?
         .l()
         .map_err(|err| err.to_string())?;
+    // Release reflection temporaries at each level of a nested type.
+    let arguments = env.auto_local(arguments);
     let arg = env
         .call_method(
             &arguments,
@@ -594,12 +598,14 @@ fn decode_ktype_arg(env: &mut JNIEnv, ktype: &JObject, idx: i32) -> JResult<Kotl
         .map_err(|err| err.to_string())?
         .l()
         .map_err(|err| err.to_string())?;
+    let arg = env.auto_local(arg);
     let arg_ktype = env
-        .call_method(arg, "getType", "()Lkotlin/reflect/KType;", &[])
+        .call_method(&arg, "getType", "()Lkotlin/reflect/KType;", &[])
         .map_err(|err| err.to_string())?
         .l()
         .map_err(|err| err.to_string())?;
-    decode_ktype(env, arg_ktype)
+    let arg_ktype = env.auto_local(arg_ktype);
+    decode_ktype(env, &arg_ktype)
 }
 
 #[no_mangle]
@@ -613,7 +619,7 @@ pub extern "C" fn Java_io_zenoh_jni_test_Serialization_serializeViaJNIKType(
 ) -> jobject {
     || -> JResult<jobject> {
         let mut serializer = ZSerializer::new();
-        let kotlin_type = decode_ktype(&mut env, ktype)?;
+        let kotlin_type = decode_ktype(&mut env, &ktype)?;
         serialize_ktype(&mut env, &mut serializer, any, &kotlin_type)?;
         let zbytes = serializer.finish();
 
@@ -812,7 +818,7 @@ pub extern "C" fn Java_io_zenoh_jni_test_Serialization_deserializeViaJNIKType(
         let decoded_bytes = decode_byte_array(&env, bytes)?;
         let zbytes = ZBytes::from(decoded_bytes);
         let mut deserializer = ZDeserializer::new(&zbytes);
-        let kotlin_type = decode_ktype(&mut env, ktype)?;
+        let kotlin_type = decode_ktype(&mut env, &ktype)?;
         let obj = deserialize_ktype(&mut env, &mut deserializer, &kotlin_type)?;
         if !deserializer.done() {
             return Err(ZDeserializeError.to_string());
